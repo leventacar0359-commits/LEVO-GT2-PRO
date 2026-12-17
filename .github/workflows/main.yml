@@ -1,1 +1,676 @@
 
+name: LEVO GT2 PRO V2 - HWT
+
+'on':
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: python -m pip install Pillow==11.3.0
+
+      - name: Build and validate HWT
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out
+
+          python - <<'PY' 2>&1 | tee out/diagnostic.txt
+          from pathlib import Path
+          from PIL import Image, ImageDraw, ImageFont
+          import struct, zipfile, io, math, itertools
+          import hashlib, json
+          import xml.etree.ElementTree as ET
+
+          SRC = Path("Panerai Blue.hwt")
+          OUT = Path("out")
+          NAME = b"LEVOAnalog2"
+          FILE = OUT / "LEVO-GT2-PRO-V2-COMPAT.hwt"
+
+          if not SRC.is_file():
+              raise SystemExit(
+                  "Depo ana dizinine Panerai Blue.hwt yukleyin."
+              )
+
+          with zipfile.ZipFile(SRC) as z:
+              assert z.testzip() is None
+              infos = z.infolist()
+              comment = z.comment
+              original = {
+                  i.filename: z.read(i) for i in infos
+              }
+
+          required = {
+              "com.huawei.watchface",
+              "description.xml",
+              "preview/",
+              "preview/cover.jpg",
+              "preview/icon_small.jpg"
+          }
+
+          assert set(original) == required
+
+          b = original["com.huawei.watchface"]
+
+          v, pn, fn, bn, u = struct.unpack_from(
+              "<HHIII", b
+          )
+
+          assert (v, pn, fn, u) == (1, 508, 136, 0)
+          assert len(b) == 16 + pn + fn + bn
+
+          proto = b[16:16+pn]
+
+          marker = b[
+              16+pn+fn:16+pn+fn+8
+          ]
+
+          assert marker == bytes.fromhex(
+              "2e2e2e2e01000001"
+          )
+
+          assert proto.count(b"Paneraibl46") == 16
+          assert len(NAME) == 11
+
+          meta = ET.fromstring(
+              original["description.xml"]
+          )
+
+          assert meta.findtext("version") == "2.5.1"
+          assert meta.findtext("screen") == "HWHD02"
+
+          body = b[16+pn+fn+8:]
+
+          MAG = bytes.fromhex("45238888")
+          ESC = bytes.fromhex("89674523")
+
+          def decode(blob):
+              assert blob[:4] == MAG
+
+              w, h = struct.unpack_from(
+                  "<HH", blob, 4
+              )
+
+              assert 0 < w <= 454
+              assert 0 < h <= 454
+
+              p = 8
+              raw = bytearray()
+
+              while p < len(blob):
+                  pix = blob[p:p+4]
+                  p += 4
+
+                  assert len(pix) == 4
+
+                  if pix == ESC:
+                      assert p+8 <= len(blob)
+
+                      pix = blob[p:p+4]
+
+                      count = struct.unpack_from(
+                          "<I", blob, p+4
+                      )[0]
+
+                      p += 8
+
+                      assert 0 < count <= w*h
+                      assert len(raw)+count*4 <= w*h*4
+
+                      raw.extend(pix*count)
+
+                  else:
+                      raw.extend(pix)
+
+                  assert len(raw) <= w*h*4
+
+              assert len(raw) == w*h*4
+
+              return Image.frombytes(
+                  "RGBA", (w,h),
+                  bytes(raw), "raw", "BGRA"
+              )
+
+          def encode(im):
+              w, h = im.size
+              raw = im.tobytes("raw", "BGRA")
+
+              out = bytearray(
+                  MAG + struct.pack("<HH", w, h)
+              )
+
+              pixels = (
+                  raw[j:j+4]
+                  for j in range(0,len(raw),4)
+              )
+
+              for px, g in itertools.groupby(pixels):
+                  n = sum(1 for _ in g)
+
+                  if n >= 3 or px == ESC:
+                      out.extend(
+                          ESC + px +
+                          struct.pack("<I", n)
+                      )
+
+                  else:
+                      out.extend(px*n)
+
+              return bytes(out)
+
+          sizes = [
+              (250,250),
+              (1,1),
+              (453,454)
+          ] + [(19,27)]*10 + [
+              (82,100),
+              (95,196),
+              (95,262),
+              (76,64)
+          ]
+
+          at = 8
+
+          for i, wanted in enumerate(sizes):
+              off, n = struct.unpack_from(
+                  "<II", b, 16+pn+i*8
+              )
+
+              assert off == at
+              assert n >= 12
+              assert off-8+n <= len(body)
+
+              assert decode(
+                  body[off-8:off-8+n]
+              ).size == wanted
+
+              at += n
+
+          assert at-8 == len(body)
+
+          print("Reference: 17/17 resources PASS")
+
+          A = 3
+          WHITE = "#F6FAFB"
+          CYAN = "#8BE4DC"
+          DARK = "#244448"
+          MUTED = "#58908E"
+
+          def cv(w,h,bg=(0,0,0,0)):
+              return Image.new(
+                  "RGBA",(w*A,h*A),bg
+              )
+
+          def pt(p):
+              return tuple(
+                  round(x*A) for x in p
+              )
+
+          def font(n):
+              try:
+                  return ImageFont.truetype(
+                      "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                      n*A
+                  )
+              except OSError:
+                  return ImageFont.load_default(
+                      size=n*A
+                  )
+
+          def text(d,p,s,n,color=WHITE):
+              d.text(
+                  pt(p),s,font=font(n),
+                  fill=color,anchor="mm"
+              )
+
+          def line(d,points,fill,width):
+              d.line(
+                  [pt(p) for p in points],
+                  fill=fill,
+                  width=max(1,round(width*A))
+              )
+
+          def ellipse(
+              d,b,fill=None,outline=None,width=1
+          ):
+              d.ellipse(
+                  pt(b),
+                  fill=fill,
+                  outline=outline,
+                  width=max(1,round(width*A))
+              )
+
+          def done(im,w,h):
+              return im.resize(
+                  (w,h),
+                  Image.Resampling.LANCZOS
+              )
+
+          def xy(cx,cy,r,a):
+              a = math.radians(a)
+              return (
+                  cx+r*math.sin(a),
+                  cy-r*math.cos(a)
+              )
+
+          bg = cv(453,454)
+          d = ImageDraw.Draw(bg)
+
+          ellipse(
+              d,(0,0,452,453),
+              fill="#000000"
+          )
+
+          ellipse(d,(12,12,441,442),outline=DARK)
+          ellipse(d,(19,19,434,435),outline=MUTED)
+
+          for i in range(60):
+              big = i % 5 == 0
+
+              line(
+                  d,
+                  [
+                      xy(227,227,202,i*6),
+                      xy(
+                          227,227,
+                          190 if big else 198,
+                          i*6
+                      )
+                  ],
+                  CYAN if big else MUTED,
+                  2 if big else 0.8
+              )
+
+          roman = [
+              "XII","I","II","III","IV","V",
+              "VI","VII","VIII","IX","X","XI"
+          ]
+
+          for i,s in enumerate(roman):
+              if i in (3,9):
+                  continue
+
+              text(d,xy(227,227,166,i*30),s,24)
+
+          text(d,(227,128),"L E V O",17,CYAN)
+          text(d,(227,322),"A N A L O G",12,MUTED)
+
+          ellipse(
+              d,(59,177,159,277),
+              fill="#071112",
+              outline=DARK
+          )
+
+          ellipse(
+              d,(64,182,154,272),
+              outline=MUTED
+          )
+
+          for i in range(12):
+              line(
+                  d,
+                  [
+                      xy(109,227,40,i*30),
+                      xy(
+                          109,227,
+                          34 if i%3==0 else 37,
+                          i*30
+                      )
+                  ],
+                  CYAN if i%3==0 else MUTED,
+                  1.5
+              )
+
+          text(d,(109,247),"SEC",9,MUTED)
+
+          d.rounded_rectangle(
+              pt((365,205,423,252)),
+              radius=8*A,
+              fill="#071112",
+              outline=DARK,
+              width=A
+          )
+
+          text(d,(394,198),"GUN",9,MUTED)
+
+          bg = done(bg,453,454)
+
+          digits = []
+
+          for i in range(10):
+              im = cv(19,27)
+              dr = ImageDraw.Draw(im)
+
+              text(dr,(9.5,13),str(i),21,CYAN)
+
+              digits.append(done(im,19,27))
+
+          def sprite(
+              w,h,px,py,length,width,col,tail
+          ):
+              im = cv(w,h)
+              dr = ImageDraw.Draw(im)
+
+              tip = py-length
+
+              if width >= 5:
+                  dr.polygon(
+                      [
+                          pt((px,tip)),
+                          pt((px+width/2,tip+10)),
+                          pt((px+width/2,py+tail)),
+                          pt((px-width/2,py+tail)),
+                          pt((px-width/2,tip+10))
+                      ],
+                      fill=col
+                  )
+
+                  line(
+                      dr,[(px,tip+13),(px,py-8)],
+                      MUTED,1.7
+                  )
+
+              else:
+                  line(
+                      dr,
+                      [(px,tip),(px,py+tail)],
+                      col,width
+                  )
+
+              return done(im,w,h)
+
+          sec = sprite(
+              82,100,46,62,37,2,CYAN,15
+          )
+
+          hour = sprite(
+              95,196,50,143,118,13,WHITE,20
+          )
+
+          minute = sprite(
+              95,262,50,203,184,8,WHITE,20
+          )
+
+          cap = cv(76,64)
+          d = ImageDraw.Draw(cap)
+
+          ellipse(d,(28,19,48,39),fill=CYAN)
+          ellipse(d,(34,25,42,33),fill="#122628")
+
+          cap = done(cap,76,64)
+
+          def show(h=10,m=8,s=36,day=17):
+              p = Image.new(
+                  "RGBA",(454,454),(0,0,0,255)
+              )
+
+              p.alpha_composite(bg,(0,0))
+
+              for x,n in zip(
+                  (378,394),f"{day:02d}"
+              ):
+                  p.alpha_composite(
+                      digits[int(n)],(x,215)
+                  )
+
+              hands = [
+                  (
+                      sec,46,62,47,165,124,s*6
+                  ),
+                  (
+                      hour,50,143,84,84,286,
+                      (h%12)*30+m*.5+s/120
+                  ),
+                  (
+                      minute,50,203,24,24,406,
+                      m*6+s*.1
+                  )
+              ]
+
+              for im,px,py,x,y,side,angle in hands:
+                  q = Image.new(
+                      "RGBA",(side,side)
+                  )
+
+                  q.alpha_composite(
+                      im,
+                      (side//2-px,side//2-py)
+                  )
+
+                  q = q.rotate(
+                      -angle,
+                      resample=Image.Resampling.BICUBIC,
+                      center=(side//2,side//2)
+                  )
+
+                  p.alpha_composite(q,(x,y))
+
+              p.alpha_composite(cap,(189,198))
+
+              return p
+
+          preview = show()
+
+          preview.save(
+              OUT/"LEVO-Onizleme.png"
+          )
+
+          images = [
+              preview.resize(
+                  (250,250),
+                  Image.Resampling.LANCZOS
+              ),
+              Image.new(
+                  "RGBA",(1,1),(0,0,0,255)
+              ),
+              bg,
+              *digits,
+              sec,hour,minute,cap
+          ]
+
+          assert [
+              im.size for im in images
+          ] == sizes
+
+          assert (
+              show(day=1).tobytes() !=
+              show(day=31).tobytes()
+          )
+
+          blobs = [encode(im) for im in images]
+
+          fat = bytearray()
+          pos = 8
+
+          for im,blob in zip(images,blobs):
+              assert (
+                  decode(blob).tobytes() ==
+                  im.tobytes()
+              )
+
+              fat.extend(
+                  struct.pack("<II",pos,len(blob))
+              )
+
+              pos += len(blob)
+
+          newbody = b"".join(blobs)
+
+          newproto = proto.replace(
+              b"Paneraibl46",NAME
+          )
+
+          assert len(newproto) == pn
+
+          assert newproto.replace(
+              NAME,b"Paneraibl46"
+          ) == proto
+
+          newbin = (
+              struct.pack(
+                  "<HHIII",
+                  v,pn,fn,len(newbody)+8,u
+              )
+              + newproto
+              + fat
+              + marker
+              + newbody
+          )
+
+          newxml = (
+              original["description.xml"]
+              .replace(b"Paneraibl46",NAME)
+              .replace(b"Kahuna",b"LEVO")
+          )
+
+          meta = ET.fromstring(newxml)
+
+          assert meta.findtext(
+              "title"
+          ) == NAME.decode()
+
+          assert meta.findtext(
+              "title-cn"
+          ) == NAME.decode()
+
+          assert meta.findtext("screen") == "HWHD02"
+          assert meta.findtext("version") == "2.5.1"
+
+          def jpg(size):
+              o = io.BytesIO()
+
+              preview.convert("RGB").resize(
+                  (size,size),
+                  Image.Resampling.LANCZOS
+              ).save(o,"JPEG",quality=92)
+
+              return o.getvalue()
+
+          replaced = {
+              "com.huawei.watchface":newbin,
+              "description.xml":newxml,
+              "preview/cover.jpg":jpg(960),
+              "preview/icon_small.jpg":jpg(390),
+              "preview/":b""
+          }
+
+          with zipfile.ZipFile(
+              FILE,"w",allowZip64=False
+          ) as z:
+              z.comment = comment
+
+              for i in infos:
+                  z.writestr(
+                      i,replaced[i.filename]
+                  )
+
+          with zipfile.ZipFile(FILE) as z:
+              assert z.testzip() is None
+              assert set(z.namelist()) == required
+
+              q = z.read("com.huawei.watchface")
+
+              vv,pp,ff,bb,uu = struct.unpack_from(
+                  "<HHIII",q
+              )
+
+              assert (vv,pp,ff,uu) == (v,pn,fn,u)
+
+              assert len(q) == 16+pp+ff+bb
+
+              assert q[16:16+pp].replace(
+                  NAME,b"Paneraibl46"
+              ) == proto
+
+              assert q[
+                  16+pp+ff:16+pp+ff+8
+              ] == marker
+
+              qb = q[16+pp+ff+8:]
+              expected = 8
+
+              for i,im in enumerate(images):
+                  off,n = struct.unpack_from(
+                      "<II",q,16+pp+i*8
+                  )
+
+                  assert off == expected
+
+                  assert decode(
+                      qb[off-8:off-8+n]
+                  ).tobytes() == im.tobytes()
+
+                  expected += n
+
+              assert expected-8 == len(qb)
+
+              for path,size in [
+                  ("preview/cover.jpg",960),
+                  ("preview/icon_small.jpg",390)
+              ]:
+                  with Image.open(
+                      io.BytesIO(z.read(path))
+                  ) as im:
+                      assert im.size == (size,size)
+                      im.verify()
+
+          assert len(newbin) < 4*1024*1024
+
+          assert FILE.stat().st_size < 4.5*1024*1024
+
+          report = {
+              "name":FILE.name,
+              "bytes":FILE.stat().st_size,
+              "sha256":hashlib.sha256(
+                  FILE.read_bytes()
+              ).hexdigest(),
+              "reference_layout":"PASS",
+              "resource_dimensions":"17/17 PASS",
+              "rle_and_fat":"PASS",
+              "zip_crc":"PASS",
+              "preview":"PASS",
+              "physical_installation":"NOT TESTED"
+          }
+
+          (OUT/"LEVO-Dogrulama.json").write_text(
+              json.dumps(report,indent=2),
+              encoding="utf-8"
+          )
+
+          print(json.dumps(report,indent=2))
+          PY
+
+      - name: Upload validated HWT
+        uses: actions/upload-artifact@v4
+        with:
+          name: LEVO-GT2-PRO-V2-HWT
+          path: |
+            out/LEVO-GT2-PRO-V2-COMPAT.hwt
+            out/LEVO-Onizleme.png
+            out/LEVO-Dogrulama.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: LEVO-GT2-PRO-V2-Diagnostics
+          path: out/diagnostic.txt
+          if-no-files-found: warn
+          retention-days: 14
